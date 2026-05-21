@@ -1,3 +1,5 @@
+import ExcelAgent from './ExcelAgent';
+import PolicyRepository from './PolicyRepository';
 import { useState, useEffect, useRef, createContext, useContext, useCallback } from "react";
 
 // ╔════════════════════════════════════════════════════════════════╗
@@ -205,14 +207,16 @@ const NAV = [
   {id:"webmail",icon:"✉️",label:"Official Webmail",short:"Mail"},
   {id:"agentmon",icon:"🤖",label:"Agent Monitor",short:"Agt"},
   {id:"auditlog",icon:"🛡",label:"Audit Log",short:"Log"},
+  {id:"excel",icon:"📗",label:"Excel Agent",short:"XL"},
+  {id:"policy",icon:"📖",label:"Policy Repository",short:"Pol"},
 ];
 
 const ROLES = {
-  finance_controller:{label:"Finance Controller",badge:"FC",color:"#D97706",description:"Full access · sanctions, budget control, audit",modules:["dashboard","salary","medical","tour","contingency","procurement","indent","budget","internalaudit","mis","meetings","webmail","agentmon","auditlog"]},
-  accounts_officer:{label:"Accounts Officer",badge:"AO",color:"#10B981",description:"Accounts processing · salary, settlements, vouchers",modules:["dashboard","salary","medical","tour","contingency","mis","meetings","webmail","auditlog"]},
-  ia_officer:{label:"Internal Audit Officer",badge:"IA",color:"#A78BFA",description:"Audit · compliance review, ATR management",modules:["dashboard","internalaudit","mis","salary","procurement","budget","auditlog"]},
-  procurement_officer:{label:"Procurement Officer",badge:"PO",color:"#3B82F6",description:"GeM & non-GeM procurement, indent, finance concurrence",modules:["dashboard","procurement","indent","budget","mis","meetings","webmail"]},
-  ddo:{label:"DDO (Drawing & Disbursing)",badge:"DDO",color:"#14B8A6",description:"DDO · salary approval, contingency sanction, TA/DA",modules:["dashboard","salary","tour","contingency","medical","mis","meetings","webmail"]},
+  finance_controller:{label:"Finance Controller",badge:"FC",color:"#D97706",description:"Full access · sanctions, budget control, audit",modules:["dashboard","salary","medical","tour","contingency","procurement","indent","budget","internalaudit","mis","meetings","webmail","agentmon","auditlog","excel","policy"]},
+  accounts_officer:{label:"Accounts Officer",badge:"AO",color:"#10B981",description:"Accounts processing · salary, settlements, vouchers",modules:["dashboard","salary","medical","tour","contingency","mis","meetings","webmail","auditlog","excel","policy"]},
+  ia_officer:{label:"Internal Audit Officer",badge:"IA",color:"#A78BFA",description:"Audit · compliance review, ATR management",modules:["dashboard","internalaudit","mis","salary","procurement","budget","auditlog","excel","policy"]},
+  procurement_officer:{label:"Procurement Officer",badge:"PO",color:"#3B82F6",description:"GeM & non-GeM procurement, indent, finance concurrence",modules:["dashboard","procurement","indent","budget","mis","meetings","webmail","excel","policy"]},
+  ddo:{label:"DDO (Drawing & Disbursing)",badge:"DDO",color:"#14B8A6",description:"DDO · salary approval, contingency sanction, TA/DA",modules:["dashboard","salary","tour","contingency","medical","mis","meetings","webmail","excel","policy"]},
   data_entry:{label:"Data Entry Operator",badge:"DEO",color:"#64748B",description:"Bill entry · limited access",modules:["dashboard","medical","tour","contingency","mis"]},
 };
 
@@ -1025,6 +1029,7 @@ const WebmailModule = ({ onAskAgent }) => {
   </div>);
 };
 
+
 // ══ AGENT MONITOR & AUDIT LOG ══════════════════════════════════════
 const FIN_AGENTS_MAP={coordinator:{name:"Finance Coordinator",color:"#D97706",icon:"◈"},salary:{name:"Salary Agent",color:"#FCD34D",icon:"💰"},medical:{name:"Medical Agent",color:"#EF4444",icon:"🏥"},tour:{name:"TA/DA Agent",color:"#B45309",icon:"✈️"},cb:{name:"CB Agent",color:"#14B8A6",icon:"🗂"},procurement:{name:"Procurement Agent",color:"#3B82F6",icon:"🛒"},audit:{name:"Audit Agent",color:"#A78BFA",icon:"🔍"},budget:{name:"Budget Agent",color:"#10B981",icon:"📊"}};
 const AgentMonModule = () => {
@@ -1271,6 +1276,8 @@ export default function FinanceSAHAYAK() {
     webmail:<WebmailModule onAskAgent={handleAskAgent}/>,
     agentmon:<AgentMonModule/>,
     auditlog:<AuditLogModule/>,
+    excel:<ExcelAgent />,
+    policy:<PolicyRepository />,
     account:<AccountPage user={user||{}} onLogout={handleLogout}/>,
   };
   if(!authChecked) return null;

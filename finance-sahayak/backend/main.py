@@ -8,6 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.database import init_db
 from app.routers import chat, finance, health
+from app.routers.excel_agent import router as excel_router
+from app.routers.policy_repo import router as policy_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,6 +49,8 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(chat.router)
 app.include_router(finance.router)
+app.include_router(excel_router)
+app.include_router(policy_router)
 
 
 # ── Entry point ───────────────────────────────────────────────────
