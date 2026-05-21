@@ -1,75 +1,60 @@
 """
 Finance-SAHAYAK · Excel Agent Router
-POST /api/excel/upload   — parse uploaded Excel, return structured preview + AI analysis
-POST /api/excel/analyze  — run deep AI analysis on already-parsed data
-GET  /api/excel/templates — download blank Excel templates for each module
+Mirrors SAHAYAK-AI pattern exactly:
+  - Files stored in  backend/data/excel/
+  - Auto-loaded on startup
+  - /api/excel/files    GET  — list loaded files
+  - /api/excel/upload   POST — upload + auto-load
+  - /api/excel/reload   POST — reload all files from folder
+  - /api/excel/chat     POST — ask a question about loaded data  ← used by main chat agent
+  - /api/excel/health   GET  — status
+  - /api/excel/files/{filename} DELETE
+  - /api/excel/templates        GET
+  - /api/excel/templates/{schema} GET — download blank template
 """
 
 import io
+import os
 import json
 import logging
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, UploadFile, HTTPException, Form
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from app.ollama_client import query_ollama
+from app.ollama_client import query_ollama, check_ollama_health
 from app.config import get_settings
 
 logger = logging.getLogger("finance.excel")
 router = APIRouter(prefix="/api/excel", tags=["excel-agent"])
 settings = get_settings()
 
+# ── Data folder (mirrors SAHAYAK-AI: backend/data/excel/) ─────────
+BASE_DIR    = Path(__file__).resolve().parent.parent.parent  # backend/
+EXCEL_DIR   = BASE_DIR / "data" / "excel"
+EXCEL_DIR.mkdir(parents=True, exist_ok=True)
 
-# ── Schema types the agent recognises ────────────────────────────
-SCHEMA_TYPES = {
-    "salary": {
-        "required_cols": ["emp_id", "emp_name", "basic", "da", "hra"],
-        "display": "Salary Register",
-        "icon": "💰",
-        "prompt_context": "Government salary register — 7th CPC rules, PFMS compliance",
-    },
-    "budget": {
-        "required_cols": ["head_name", "allocation", "expenditure"],
-        "display": "Budget Statement",
-        "icon": "📊",
-        "prompt_context": "Budget utilisation — GFR 2017, lapsing risk, re-appropriation",
-    },
-    "procurement": {
-        "required_cols": ["item_description", "total_value", "method"],
-        "display": "Procurement Register",
-        "icon": "🛒",
-        "prompt_context": "Procurement register — GeM preference GFR Rule 149, CVC guidelines",
-    },
-    "medical": {
-        "required_cols": ["emp_name", "amount_claimed", "diagnosis"],
-        "display": "Medical Claims",
-        "icon": "🏥",
-        "prompt_context": "Medical claims — CGHS / CS(MA) Rules, 45-day SLA",
-    },
-    "tour": {
-        "required_cols": ["emp_name", "destination", "advance_drawn"],
-        "display": "TA/DA Bills",
-        "icon": "✈️",
-        "prompt_context": "Tour advance — SR Rule 170, 15-day settlement mandate",
-    },
-    "contingency": {
-        "required_cols": ["payee", "amount", "budget_head"],
-        "display": "Contingency Bills",
-        "icon": "🗂",
-        "prompt_context": "Contingency vouchers — GFR Rule 154/163, TDS/GST compliance",
-    },
-    "audit": {
-        "required_cols": ["para_no", "head", "risk_level"],
-        "display": "Audit Observations",
-        "icon": "🔍",
-        "prompt_context": "Audit ATR — CVC guidelines, recovery recommendations",
-    },
-}
+# ── In-memory store: filename → parsed data ───────────────────────
+_loaded_files: dict[str, dict] = {}
+
+# ── Finance-specific prompt ───────────────────────────────────────
+EXCEL_SYSTEM_PROMPT = """You are Finance-SAHAYAK's Excel Agent — an expert in reading government finance registers.
+
+You have been given the contents of one or more Excel/CSV files. Answer the user's question using ONLY the data provided.
+
+Rules:
+- Apply GFR 2017, 7th CPC, CGHS, SR Rules, GeM guidelines when relevant
+- Cite rule numbers when flagging compliance issues
+- Use Indian number formatting (₹, Lakhs, Crores)
+- Present tables in Markdown format when comparing multiple rows
+- Always end compliance analysis with: *[Finance Officer approval mandatory per GFR 2017 Rule 21]*
+- Be concise and action-oriented"""
 
 
-def _try_import_openpyxl():
+# ── openpyxl import helper ────────────────────────────────────────
+def _get_openpyxl():
     try:
         import openpyxl
         return openpyxl
@@ -77,340 +62,341 @@ def _try_import_openpyxl():
         raise HTTPException(500, "openpyxl not installed — run: pip install openpyxl")
 
 
-def _normalise_header(h: str) -> str:
+def _normalise_col(h: str) -> str:
     return str(h).strip().lower().replace(" ", "_").replace("-", "_")
 
 
-def _detect_schema(headers: list[str]) -> Optional[str]:
-    """Auto-detect which finance module this Excel file belongs to."""
-    norm = set(_normalise_header(h) for h in headers)
-    best, best_score = None, 0
-    for key, meta in SCHEMA_TYPES.items():
-        hits = sum(1 for col in meta["required_cols"] if col in norm)
-        if hits > best_score:
-            best, best_score = key, hits
+def _detect_schema(headers: list[str]) -> str:
+    schemas = {
+        "salary":      ["emp_id","emp_name","basic","da","hra","net_pay","net","gross"],
+        "budget":      ["head_name","allocation","expenditure","utilisation","budget"],
+        "procurement": ["item_description","total_value","method","vendor","order_id"],
+        "medical":     ["emp_name","amount_claimed","diagnosis","hospital","claim_id"],
+        "tour":        ["destination","advance_drawn","tour_from","bill_id","ta"],
+        "contingency": ["payee","amount","budget_head","bill_id","sanction"],
+        "audit":       ["para_no","head","risk_level","obs_id","observation"],
+    }
+    norm = {_normalise_col(h) for h in headers}
+    best, best_score = "generic", 0
+    for key, keywords in schemas.items():
+        score = sum(1 for k in keywords if any(k in n for n in norm))
+        if score > best_score:
+            best, best_score = key, score
     return best if best_score >= 2 else "generic"
 
 
-def _parse_excel_bytes(content: bytes) -> dict:
-    """Parse Excel bytes → {headers, rows, sheet_name, row_count}"""
-    openpyxl = _try_import_openpyxl()
-    wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
-    ws = wb.active
+def _parse_file(path: Path) -> dict:
+    """Parse an Excel or CSV file and return structured data."""
+    ext = path.suffix.lower()
 
-    rows_iter = ws.iter_rows(values_only=True)
-    header_row = next(rows_iter, None)
-    if not header_row:
-        raise HTTPException(400, "Excel file appears empty")
+    if ext == ".csv":
+        import csv
+        rows = []
+        headers = []
+        with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
+            reader = csv.DictReader(f)
+            headers = list(reader.fieldnames or [])
+            for row in reader:
+                rows.append(dict(row))
+                if len(rows) >= 1000:
+                    break
+        sheets = [{"sheet": path.stem, "rows": rows, "headers": headers}]
 
-    headers = [str(h).strip() if h is not None else f"Col{i}" for i, h in enumerate(header_row)]
+    else:  # xlsx / xls / xlsm
+        openpyxl = _get_openpyxl()
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        sheets = []
+        for ws in wb.worksheets:
+            iter_rows = ws.iter_rows(values_only=True)
+            header_row = next(iter_rows, None)
+            if not header_row:
+                continue
+            headers = [str(h).strip() if h is not None else f"Col{i}"
+                       for i, h in enumerate(header_row)]
+            rows = []
+            for row in iter_rows:
+                d = {headers[i]: (str(v) if v is not None else "")
+                     for i, v in enumerate(row) if i < len(headers)}
+                if any(v.strip() for v in d.values()):
+                    rows.append(d)
+                if len(rows) >= 1000:
+                    break
+            sheets.append({"sheet": ws.title, "rows": rows, "headers": headers})
+        wb.close()
 
-    data_rows = []
-    for row in rows_iter:
-        row_dict = {}
-        for col_idx, val in enumerate(row):
-            if col_idx < len(headers):
-                row_dict[headers[col_idx]] = str(val) if val is not None else ""
-        if any(v.strip() for v in row_dict.values()):
-            data_rows.append(row_dict)
-        if len(data_rows) >= 500:  # cap for safety
-            break
+    # Build per-sheet summary
+    for sh in sheets:
+        sh["row_count"] = len(sh["rows"])
+        sh["schema"]    = _detect_schema(sh["headers"])
+        sh["columns"]   = sh["headers"]   # alias for frontend compat
 
-    wb.close()
     return {
-        "headers": headers,
-        "rows": data_rows,
-        "sheet_name": ws.title,
-        "row_count": len(data_rows),
+        "filename": path.name,
+        "path":     str(path),
+        "size_kb":  round(path.stat().st_size / 1024, 1),
+        "sheets":   sheets,
     }
 
 
-def _rows_to_summary_text(headers: list, rows: list, schema: str) -> str:
-    """Convert parsed rows to a compact text summary for LLM."""
-    lines = [f"Excel Sheet — Schema: {schema} | Rows: {len(rows)}"]
-    lines.append("Columns: " + ", ".join(headers))
-    lines.append("")
+def _build_data_context(query: str) -> str:
+    """Serialise all loaded files into a text context for the LLM."""
+    if not _loaded_files:
+        return ""
+    parts = []
+    for fname, fdata in _loaded_files.items():
+        for sh in fdata["sheets"]:
+            rows = sh["rows"]
+            headers = sh["headers"]
+            schema  = sh["schema"]
+            # Numeric stats
+            stats = []
+            for h in headers:
+                vals = []
+                for r in rows:
+                    try:
+                        vals.append(float(str(r.get(h,"")).replace(",","").replace("₹","")))
+                    except Exception:
+                        pass
+                if vals:
+                    stats.append(f"  {h}: sum={sum(vals):,.0f}  avg={sum(vals)/len(vals):,.2f}  min={min(vals):,.0f}  max={max(vals):,.0f}")
 
-    # Compute numeric column stats
-    numeric_stats = {}
-    for h in headers:
-        vals = []
-        for row in rows:
+            lines = [
+                f"=== File: {fname}  Sheet: {sh['sheet']}  Schema: {schema}  Rows: {len(rows)} ===",
+                "Columns: " + ", ".join(headers),
+            ]
+            if stats:
+                lines.append("Numeric stats:")
+                lines.extend(stats)
+
+            # Status distribution
+            for h in headers:
+                if "status" in h.lower() or "risk" in h.lower():
+                    from collections import Counter
+                    cnt = Counter(r.get(h, "—") for r in rows)
+                    lines.append(f"Status ({h}): " + ", ".join(f"{k}={v}" for k, v in cnt.most_common(10)))
+
+            # Sample rows (first 50 or all if fewer)
+            lines.append(f"\nData rows (showing up to 50 of {len(rows)}):")
+            for row in rows[:50]:
+                lines.append("  " + " | ".join(f"{k}: {v}" for k, v in list(row.items())[:10]))
+
+            parts.append("\n".join(lines))
+
+    return "\n\n".join(parts)
+
+
+def _load_folder() -> list[str]:
+    """Load / reload all Excel + CSV files from EXCEL_DIR into memory."""
+    loaded = []
+    for ext in ("*.xlsx", "*.xls", "*.xlsm", "*.csv"):
+        for path in EXCEL_DIR.glob(ext):
             try:
-                v = float(str(row.get(h, "")).replace(",", "").replace("₹", ""))
-                vals.append(v)
-            except Exception:
-                pass
-        if vals:
-            numeric_stats[h] = {
-                "min": min(vals), "max": max(vals),
-                "sum": sum(vals), "avg": sum(vals) / len(vals),
-                "count": len(vals),
-            }
-
-    if numeric_stats:
-        lines.append("Numeric column statistics:")
-        for col, stats in numeric_stats.items():
-            lines.append(
-                f"  {col}: min={stats['min']:,.0f}  max={stats['max']:,.0f}"
-                f"  sum={stats['sum']:,.0f}  avg={stats['avg']:,.2f}"
-            )
-        lines.append("")
-
-    # Status column analysis
-    for h in headers:
-        if "status" in h.lower() or "flag" in h.lower():
-            from collections import Counter
-            counts = Counter(row.get(h, "") for row in rows)
-            lines.append(f"Status distribution ({h}):")
-            for k, v in counts.most_common():
-                lines.append(f"  {k}: {v}")
-            lines.append("")
-
-    # First 10 rows sample
-    lines.append("Sample rows (first 10):")
-    for row in rows[:10]:
-        lines.append("  " + " | ".join(f"{k}: {v}" for k, v in list(row.items())[:8]))
-
-    return "\n".join(lines)
+                _loaded_files[path.name] = _parse_file(path)
+                loaded.append(path.name)
+                logger.info(f"Excel Agent loaded: {path.name}")
+            except Exception as e:
+                logger.warning(f"Could not parse {path.name}: {e}")
+    return loaded
 
 
-def _build_analysis_prompt(schema: str, summary: str, user_question: str = "") -> str:
-    meta = SCHEMA_TYPES.get(schema, {"prompt_context": "Government finance data"})
-    q = user_question.strip() or "Perform a complete GFR-compliant compliance review."
-    return (
-        f"Finance-SAHAYAK Excel Analysis — {meta['prompt_context']}\n\n"
-        f"{summary}\n\n"
-        f"Finance Officer Question: {q}\n\n"
-        f"Provide:\n"
-        f"1. Executive summary (3-4 sentences)\n"
-        f"2. Key statistics and patterns\n"
-        f"3. Compliance issues / flags (with rule citations)\n"
-        f"4. Action items prioritised by urgency\n"
-        f"5. Recommendations with GFR / regulatory basis\n\n"
-        f"Use markdown. Always end: *[AI Advisory — Finance Officer approval mandatory per GFR 2017 Rule 21]*"
-    )
+# ── Auto-load on import ───────────────────────────────────────────
+_load_folder()
 
 
-# ── Template workbooks ────────────────────────────────────────────
+# ── Schema templates ──────────────────────────────────────────────
 TEMPLATES = {
-    "salary": {
-        "headers": ["emp_id","emp_name","designation","pay_level","basic","da_35pct","hra_20pct","ta","gross","pf_12pct","nps_10pct","total_deductions","net_pay","bank_account","bank_name","status","remarks"],
-        "sample": [["EMP001","SHRI RAMESH SHARMA","Scientist-D","10","67700","23695","13540","3600","108535","8124","6770","14894","93641","SBI XXXXXX4421","State Bank of India","Pending",""]],
-        "display": "Salary Register",
-    },
-    "budget": {
-        "headers": ["code","head_name","fy","allocation_lakhs","expenditure_lakhs","surrender_lakhs","utilisation_pct","balance_lakhs","remarks"],
-        "sample": [["2202","Salaries & Wages","2025-26","484","362","0","74.8","122","On track"]],
-        "display": "Budget Statement",
-    },
-    "procurement": {
-        "headers": ["order_id","item_description","quantity","unit_rate","total_value","vendor","category","method","gem_bid_ref","finance_concurrence","status","remarks"],
-        "sample": [["GEM/26/041","Servers Dell PowerEdge R750","4","420000","1680000","Dell India Pvt. Ltd.","IT Infrastructure","GeM","GEM-2026-04122","No","Pending",""]],
-        "display": "Procurement Register",
-    },
-    "medical": {
-        "headers": ["claim_id","emp_name","designation","hospital","diagnosis","admission_date","discharge_date","amount_claimed","amount_eligible","cghs_applicable","status","days_pending","documents","remarks"],
-        "sample": [["MED/26/041","SHRI RAJESH SHARMA","Scientist-D","AIIMS Delhi","Cardiac Catheterization","05-Jan-2026","09-Jan-2026","84200","84200","Yes","Pending","79","Discharge Summary, Bills, CGHS Card",""]],
-        "display": "Medical Claims",
-    },
-    "tour": {
-        "headers": ["bill_id","emp_name","designation","destination","tour_from","tour_to","days","purpose","travel_mode","advance_drawn","actual_amount","adjustment","status","days_pending","remarks"],
-        "sample": [["TA/26/089","SHRI RAJESH SHARMA","Scientist-D","Delhi","15-Mar-2026","17-Mar-2026","3","Ministry Review Meeting","Air","12000","14800","2800","Pending","4",""]],
-        "display": "TA/DA Bills",
-    },
-    "contingency": {
-        "headers": ["bill_id","budget_head","amount","payee","purpose","bill_date","sanction_no","quotations","gst_percent","tds_percent","status","audit_flag","remarks"],
-        "sample": [["CB/26/112","Contingency — Office Supplies","18400","M/s Sharma Stationery","Stationery for Q4","15-Mar-2026","CDAC/AO/2026/412","1","18","0","Pending","No","GeM not available"]],
-        "display": "Contingency Bills",
-    },
+    "salary":      {"display":"Salary Register",       "headers":["emp_id","emp_name","designation","pay_level","basic","da_35pct","hra_20pct","ta","gross","pf_12pct","nps_10pct","total_deductions","net_pay","bank_account","status","remarks"],"sample":[["EMP001","SHRI RAMESH SHARMA","Scientist-D","11","67700","23695","13540","3600","108535","8124","6770","14894","93641","SBI XXXXXX4421","Pending",""]]},
+    "budget":      {"display":"Budget Statement",      "headers":["code","head_name","fy","allocation_lakhs","expenditure_lakhs","surrender_lakhs","utilisation_pct","balance_lakhs","remarks"],"sample":[["2202","Salaries & Wages","2025-26","484","362","0","74.8","122","On track"]]},
+    "procurement": {"display":"Procurement Register",  "headers":["order_id","item_description","quantity","unit_rate","total_value","vendor","category","method","gem_bid_ref","finance_concurrence","status","remarks"],"sample":[["GEM/26/041","Servers Dell PowerEdge R750","4","420000","1680000","Dell India Pvt. Ltd.","IT Infrastructure","GeM","GEM-2026-04122","No","Pending",""]]},
+    "medical":     {"display":"Medical Claims",         "headers":["claim_id","emp_name","designation","hospital","diagnosis","admission_date","discharge_date","amount_claimed","amount_eligible","cghs_applicable","status","days_pending","documents","remarks"],"sample":[["MED/26/041","SHRI RAJESH SHARMA","Scientist-D","AIIMS Delhi","Cardiac Catheterization","05-Jan-2026","09-Jan-2026","84200","84200","Yes","Pending","79","Discharge Summary, Bills",""]]},
+    "tour":        {"display":"TA/DA Bills",            "headers":["bill_id","emp_name","designation","destination","tour_from","tour_to","days","purpose","travel_mode","advance_drawn","actual_amount","adjustment","status","days_pending","remarks"],"sample":[["TA/26/089","SHRI RAJESH SHARMA","Scientist-D","Delhi","15-Mar-2026","17-Mar-2026","3","Ministry Meeting","Air","12000","14800","2800","Pending","4",""]]},
+    "contingency": {"display":"Contingency Bills",     "headers":["bill_id","budget_head","amount","payee","purpose","bill_date","sanction_no","quotations","gst_percent","tds_percent","status","remarks"],"sample":[["CB/26/112","Office Supplies","18400","M/s Sharma Stationery","Stationery Q4","15-Mar-2026","CDAC/AO/2026/412","1","18","0","Pending",""]]},
+    "audit":       {"display":"Audit Observations",    "headers":["obs_id","para_no","head","category","risk_level","observation","due_date","responsible","amount_involved","status","remarks"],"sample":[["IA/Q4/26/001","1","GeM Bypass","Compliance","High","LTE used without GeM check","30-Apr-2026","PO","380000","Pending",""]]},
 }
 
 
-def _create_template_workbook(schema: str) -> bytes:
-    openpyxl = _try_import_openpyxl()
+def _create_template(schema: str) -> bytes:
+    openpyxl = _get_openpyxl()
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
-
     tmpl = TEMPLATES.get(schema)
     if not tmpl:
-        raise HTTPException(404, f"No template for schema '{schema}'")
-
+        raise HTTPException(404, f"No template for '{schema}'")
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = tmpl["display"]
-
-    header_fill = PatternFill("solid", fgColor="1A2E25")
-    header_font = Font(bold=True, color="34D399", size=10)
-    sample_fill = PatternFill("solid", fgColor="0C1A14")
-    thin = Side(border_style="thin", color="2E4038")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-
-    # Header row
-    for col_idx, h in enumerate(tmpl["headers"], 1):
-        cell = ws.cell(row=1, column=col_idx, value=h)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = border
-        ws.column_dimensions[get_column_letter(col_idx)].width = max(15, len(h) + 4)
-
-    # Sample row
-    for row_idx, sample_row in enumerate(tmpl["sample"], 2):
-        for col_idx, val in enumerate(sample_row, 1):
-            cell = ws.cell(row=row_idx, column=col_idx, value=val)
-            cell.fill = sample_fill
-            cell.font = Font(color="C9C4B8", size=9)
-            cell.border = border
-
-    ws.row_dimensions[1].height = 22
-
-    # Instructions sheet
-    ws2 = wb.create_sheet("Instructions")
-    ws2["A1"] = f"Finance-SAHAYAK · {tmpl['display']} Template"
-    ws2["A1"].font = Font(bold=True, size=12, color="10B981")
-    ws2["A3"] = "Instructions:"
-    ws2["A3"].font = Font(bold=True)
-    instructions = [
-        "1. Fill data in the first sheet starting from row 2 (row 1 = headers, do not modify).",
-        "2. Keep column headers exactly as they are — the Excel Agent uses them to detect schema.",
-        "3. Date format: DD-MMM-YYYY (e.g. 15-Mar-2026)",
-        "4. Currency: plain numbers without ₹ or commas (e.g. 84200, not ₹84,200)",
-        "5. Status values: Pending / Approved / Rejected / Paid / Settled / Held",
-        "6. Upload via Finance-SAHAYAK → Excel Agent → Upload tab",
-        f"7. This template covers: {tmpl['display']}",
-        "",
-        "Rules applied during analysis:",
-        "  • GFR 2017 (General Financial Rules)",
-        "  • 7th CPC (Pay Commission)",
-        "  • CGHS / CS(MA) Medical Rules",
-        "  • SR Rules (TA/DA)",
-        "  • GeM procurement preference",
-        "  • CVC transparency guidelines",
-    ]
-    for i, line in enumerate(instructions, 4):
-        ws2[f"A{i}"] = line
-        ws2[f"A{i}"].font = Font(size=10, color="C9C4B8" if line.startswith(" ") else "F8F5EE")
-
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
+    hfill = PatternFill("solid", fgColor="1A2E25")
+    hfont = Font(bold=True, color="34D399", size=10)
+    sfill = PatternFill("solid", fgColor="0C1A14")
+    thin  = Side(border_style="thin", color="2E4038")
+    bdr   = Border(left=thin, right=thin, top=thin, bottom=thin)
+    for ci, h in enumerate(tmpl["headers"], 1):
+        c = ws.cell(row=1, column=ci, value=h)
+        c.font = hfont; c.fill = hfill
+        c.alignment = Alignment(horizontal="center"); c.border = bdr
+        ws.column_dimensions[get_column_letter(ci)].width = max(14, len(h)+3)
+    for ri, row in enumerate(tmpl["sample"], 2):
+        for ci, v in enumerate(row, 1):
+            c = ws.cell(row=ri, column=ci, value=v)
+            c.fill = sfill; c.font = Font(color="C9C4B8", size=9); c.border = bdr
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     return buf.read()
 
 
-# ── Routes ────────────────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════
+#  API Routes
+# ══════════════════════════════════════════════════════════════════
 
-@router.post("/upload")
-async def upload_excel(
-    file: UploadFile = File(...),
-    question: str = Form(default=""),
-    schema_hint: str = Form(default=""),
-):
-    """
-    Upload an Excel file (.xlsx / .xls).
-    Returns parsed preview, auto-detected schema, column stats,
-    and an AI compliance analysis.
-    """
-    if not file.filename or not file.filename.lower().endswith((".xlsx", ".xls", ".xlsm")):
-        raise HTTPException(400, "Please upload an Excel file (.xlsx or .xls)")
-
-    content = await file.read()
-    if len(content) > 10 * 1024 * 1024:  # 10 MB cap
-        raise HTTPException(413, "File too large (max 10 MB)")
-
-    try:
-        parsed = _parse_excel_bytes(content)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Excel parse error: {e}")
-        raise HTTPException(400, f"Could not read Excel file: {e}")
-
-    schema = schema_hint.strip() or _detect_schema(parsed["headers"])
-    summary = _rows_to_summary_text(parsed["headers"], parsed["rows"], schema)
-
-    # Compute numeric stats for frontend charts
-    numeric_stats = {}
-    for h in parsed["headers"]:
-        vals = []
-        for row in parsed["rows"]:
-            try:
-                v = float(str(row.get(h, "")).replace(",", "").replace("₹", ""))
-                vals.append(v)
-            except Exception:
-                pass
-        if vals:
-            numeric_stats[h] = {
-                "min": round(min(vals), 2),
-                "max": round(max(vals), 2),
-                "sum": round(sum(vals), 2),
-                "avg": round(sum(vals) / len(vals), 2),
-                "count": len(vals),
-            }
-
-    # Status distribution
-    status_dist = {}
-    for h in parsed["headers"]:
-        if "status" in h.lower() or "risk" in h.lower() or "flag" in h.lower():
-            from collections import Counter
-            cnt = Counter(row.get(h, "—") for row in parsed["rows"])
-            status_dist[h] = dict(cnt.most_common())
-
-    # AI analysis
-    ai_analysis = ""
-    try:
-        prompt = _build_analysis_prompt(schema, summary, question)
-        ai_analysis = await query_ollama(message=prompt, history=[])
-    except Exception as e:
-        logger.warning(f"Ollama unavailable: {e}")
-        meta = SCHEMA_TYPES.get(schema, {})
-        ai_analysis = (
-            f"## Excel Analysis — {meta.get('display', schema.title())} ({parsed['row_count']} rows)\n\n"
-            f"**Ollama LLM offline** — showing structural analysis only.\n\n"
-            f"**Columns detected:** {', '.join(parsed['headers'])}\n\n"
-            f"**Auto-detected schema:** `{schema}`\n\n"
-            f"**Numeric columns:** {', '.join(numeric_stats.keys())}\n\n"
-            f"Start Ollama (`ollama serve`) for full GFR compliance analysis.\n\n"
-            f"*[AI Advisory — Finance Officer approval mandatory per GFR 2017 Rule 21]*"
-        )
-
+@router.get("/health")
+async def excel_health():
+    ollama = await check_ollama_health()
     return {
-        "filename": file.filename,
-        "sheet_name": parsed["sheet_name"],
-        "row_count": parsed["row_count"],
-        "headers": parsed["headers"],
-        "preview_rows": parsed["rows"][:50],   # first 50 for table display
-        "schema": schema,
-        "schema_display": SCHEMA_TYPES.get(schema, {}).get("display", schema.title()),
-        "numeric_stats": numeric_stats,
-        "status_distribution": status_dist,
-        "ai_analysis": ai_analysis,
-        "summary_text": summary,
+        "status": "ok",
+        "files_loaded": len(_loaded_files),
+        "data_folder": str(EXCEL_DIR),
+        "ollama": ollama,
     }
 
 
-@router.post("/analyze")
-async def reanalyze(payload: dict):
-    """Re-run AI analysis on already-parsed data with a new question."""
-    schema = payload.get("schema", "generic")
-    summary = payload.get("summary_text", "")
-    question = payload.get("question", "")
+@router.get("/files")
+async def list_files():
+    """Return metadata for all loaded files — same response shape as SAHAYAK-AI."""
+    files = []
+    for fname, fdata in _loaded_files.items():
+        files.append({
+            "filename": fname,
+            "size_kb":  fdata["size_kb"],
+            "sheets": [
+                {
+                    "sheet":   sh["sheet"],
+                    "rows":    sh["row_count"],
+                    "columns": sh["headers"],
+                    "schema":  sh["schema"],
+                }
+                for sh in fdata["sheets"]
+            ],
+        })
+    return {"files": files, "count": len(files), "data_folder": str(EXCEL_DIR)}
 
-    if not summary:
-        raise HTTPException(400, "summary_text required")
 
-    prompt = _build_analysis_prompt(schema, summary, question)
+@router.post("/upload")
+async def upload_excel(file: UploadFile = File(...)):
+    """
+    Save file to backend/data/excel/ and load it into memory.
+    Mirrors SAHAYAK-AI upload behaviour exactly.
+    """
+    fname = file.filename or "upload.xlsx"
+    ext   = fname.rsplit(".", 1)[-1].lower()
+    if ext not in ("xlsx", "xls", "xlsm", "csv"):
+        raise HTTPException(400, "Only .xlsx, .xls, .xlsm, .csv supported")
+
+    content = await file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(413, "File too large (max 20 MB)")
+
+    dest = EXCEL_DIR / fname
+    dest.write_bytes(content)
+
     try:
-        text = await query_ollama(message=prompt, history=[])
-    except Exception:
-        text = "⚠️ Ollama offline. Start with `ollama serve` and retry."
+        fdata = _parse_file(dest)
+        _loaded_files[fname] = fdata
+    except Exception as e:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, f"Could not parse file: {e}")
 
-    return {"ai_analysis": text}
+    sheets_info = [
+        {"sheet": sh["sheet"], "rows": sh["row_count"],
+         "columns": sh["headers"], "schema": sh["schema"]}
+        for sh in fdata["sheets"]
+    ]
+    return {
+        "filename": fname,
+        "size_kb":  fdata["size_kb"],
+        "sheets":   sheets_info,
+        "saved_to": str(dest),
+    }
 
+
+@router.post("/reload")
+async def reload_folder():
+    """
+    Reload all files from backend/data/excel/ — mirrors SAHAYAK-AI /reload.
+    Place files in the folder manually and call this.
+    """
+    _loaded_files.clear()
+    loaded = _load_folder()
+    return {"count": len(loaded), "loaded": loaded, "data_folder": str(EXCEL_DIR)}
+
+
+@router.delete("/files/{filename}")
+async def delete_file(filename: str):
+    """Remove a file from memory and optionally from disk."""
+    _loaded_files.pop(filename, None)
+    path = EXCEL_DIR / filename
+    if path.exists():
+        path.unlink()
+    return {"deleted": filename}
+
+
+class ExcelChatRequest(BaseModel):
+    message: str
+    history: list[dict] = []
+    max_rows: int = 100
+
+
+@router.post("/chat")
+async def excel_chat(req: ExcelChatRequest):
+    """
+    Main Excel Agent chat endpoint.
+    Called by:
+      - ExcelAgent.jsx directly
+      - The main Finance-SAHAYAK /api/chat agent when it detects Excel keywords
+    Mirrors SAHAYAK-AI /api/excel/chat exactly.
+    """
+    if not _loaded_files:
+        return {
+            "response": "No Excel files loaded. Upload a file or place files in `backend/data/excel/` and click Reload.",
+            "files_used": [],
+            "agent": "excel_agent",
+        }
+
+    data_context = _build_data_context(req.message)
+    files_used   = list(_loaded_files.keys())
+
+    prompt = (
+        f"{EXCEL_SYSTEM_PROMPT}\n\n"
+        f"LOADED EXCEL DATA:\n{data_context}\n\n"
+        f"Question: {req.message}"
+    )
+
+    history = [{"role": h.get("role","user"), "content": h.get("text","")}
+               for h in req.history[-6:]]
+
+    try:
+        response = await query_ollama(
+            message=prompt,
+            history=[],   # context already in prompt
+            officer_id="EXCEL-AGENT",
+        )
+    except Exception as e:
+        response = (
+            f"**Excel Agent — Ollama Offline**\n\n"
+            f"Loaded files: {', '.join(files_used)}\n\n"
+            f"Start Ollama (`ollama serve`) to get AI analysis.\n\n"
+            f"Raw data context is available — {sum(len(f['sheets']) for f in _loaded_files.values())} sheet(s) loaded."
+        )
+
+    return {
+        "response":   response,
+        "files_used": files_used,
+        "agent":      "excel_agent",
+    }
+
+
+# ── Templates ─────────────────────────────────────────────────────
 
 @router.get("/templates")
 async def list_templates():
-    """List available blank Excel templates."""
     return {
         "templates": [
             {"key": k, "display": v["display"], "cols": len(v["headers"])}
@@ -421,12 +407,9 @@ async def list_templates():
 
 @router.get("/templates/{schema}")
 async def download_template(schema: str):
-    """Download a blank Excel template for the given schema."""
-    xlsx_bytes = _create_template_workbook(schema)
-    tmpl = TEMPLATES.get(schema, {})
-    filename = f"finance_sahayak_{schema}_template.xlsx"
+    xlsx = _create_template(schema)
     return StreamingResponse(
-        io.BytesIO(xlsx_bytes),
+        io.BytesIO(xlsx),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="finance_sahayak_{schema}_template.xlsx"'},
     )

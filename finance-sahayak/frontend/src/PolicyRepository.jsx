@@ -173,7 +173,20 @@ export default function PolicyRepository() {
     setSearching(false);
   };
 
-  // ── Upload user policy doc (PDF/DOCX) ────────────────────────
+  // ── Refresh uploaded docs list ──────────────────────────────
+  const refreshDocs = useCallback(async () => {
+    try {
+      const r = await fetch(`${BACKEND}/api/policy/files`);
+      if (r.ok) {
+        const d = await r.json();
+        setUploadedDocs(d.files || []);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => { refreshDocs(); }, [refreshDocs]);
+
+  // ── Upload policy doc ────────────────────────────────────────
   const handleUpload = async (fileObj) => {
     if (!fileObj) return;
     const ext = fileObj.name.split(".").pop().toLowerCase();
@@ -182,19 +195,22 @@ export default function PolicyRepository() {
       return;
     }
     setUploading(true);
-    // For now, just store locally in session since backend doesn't have PDF parsing
-    // Show the file as "indexed" with a note
-    const sizeKb = Math.round(fileObj.size / 1024);
-    setUploadedDocs(prev => [...prev, {
-      filename: fileObj.name,
-      size_kb: sizeKb,
-      ext: ext,
-    }]);
-    setMessages(m => [...m, {
-      id: msgId.current++, role:"assistant",
-      text: `✅ **${fileObj.name}** added to session (${sizeKb} KB).\n\nYou can now ask policy questions — I will reference this document context alongside the built-in GFR/7th CPC/CGHS rules.\n\nSwitch to **Policy Query** tab to ask questions.`,
-    }]);
-    setActiveTab("chat");
+    const fd = new FormData();
+    fd.append("file", fileObj);
+    try {
+      const r = await fetch(`${BACKEND}/api/policy/upload`, { method:"POST", body:fd });
+      const d = await r.json();
+      if (r.ok) {
+        await refreshDocs();
+        setMessages(m => [...m, {
+          id: msgId.current++, role:"assistant",
+          text: `✅ **${d.filename}** saved to \`backend/docs/policy/\` and indexed!\n\n- **${d.chunks}** searchable sections\n- **${d.size_kb} KB**\n\nThis document will now be searched automatically for every policy query.`,
+        }]);
+        setActiveTab("chat");
+      } else {
+        alert(d.detail || "Upload failed");
+      }
+    } catch(e) { alert("Upload error: " + e.message); }
     setUploading(false);
     if (fileRef.current) fileRef.current.value = "";
   };
@@ -205,12 +221,29 @@ export default function PolicyRepository() {
     if (f) handleUpload(f);
   };
 
-  const handleDelete = (filename) => {
-    setUploadedDocs(prev => prev.filter(f => f.filename !== filename));
-    setMessages(m => [...m, {
-      id: msgId.current++, role:"assistant",
-      text: `🗑️ **${filename}** removed from session.`,
-    }]);
+  // ── Reload docs folder ───────────────────────────────────────
+  const handleReload = async () => {
+    try {
+      const r = await fetch(`${BACKEND}/api/policy/reload`, { method:"POST" });
+      const d = await r.json();
+      await refreshDocs();
+      setMessages(m => [...m, {
+        id: msgId.current++, role:"assistant",
+        text: `🔄 Policy folder reloaded — **${d.count}** doc(s) indexed from \`backend/docs/policy/\`:\n${d.loaded.map(f=>`- ${f}`).join("\n")||"- none"}`,
+      }]);
+    } catch(e) { alert("Reload failed"); }
+  };
+
+  const handleDelete = async (filename) => {
+    if (!window.confirm(`Remove "${filename}" from Policy Repository?`)) return;
+    try {
+      await fetch(`${BACKEND}/api/policy/files/${encodeURIComponent(filename)}`, { method:"DELETE" });
+      await refreshDocs();
+      setMessages(m => [...m, {
+        id: msgId.current++, role:"assistant",
+        text: `🗑️ **${filename}** removed from Policy Repository.`,
+      }]);
+    } catch(e) { alert("Delete failed: " + e.message); }
   };
 
   // ── Policy chat ──────────────────────────────────────────────
@@ -227,13 +260,13 @@ export default function PolicyRepository() {
     setMessages(m => [...m, { id:aid, role:"assistant", text:"", streaming:true }]);
 
     try {
-      const r = await fetch(`${BACKEND}/api/policy/ask`, {
+      const r = await fetch(`${BACKEND}/api/policy/chat`, {
         method:"POST", headers:{"Content-Type":"application/json"},
         body: JSON.stringify({ question:q, category: activeCat || "" }),
       });
       const d = await r.json();
       const sources = d.sources?.length
-        ? `\n\n---\n📋 *Sources: ${d.sources.map(s=>`${s.act} ${s.rule_no}`).join(" · ")}*`
+        ? `\n\n---\n📋 *Sources: ${d.sources.join(" · ")}*`
         : "";
       setMessages(m => m.map(msg =>
         msg.id===aid
@@ -255,7 +288,7 @@ export default function PolicyRepository() {
   const getCatIcon  = (key) => CAT_META[key]?.icon  || "📄";
 
   return (
-    <div style={{ display:"flex", flexDirection:"column", height:"100%",
+    <div style={{ display:"flex", flexDirection:"column", height:"100%", minHeight:0,
       background:T.bg, fontFamily:"'DM Mono',monospace, system-ui", color:T.white }}>
       <style>{`
         @keyframes prSpin { to { transform:rotate(360deg) } }
@@ -293,6 +326,11 @@ export default function PolicyRepository() {
           <input ref={fileRef} type="file" accept=".pdf,.docx,.doc,.txt,.md"
             style={{ display:"none" }}
             onChange={e => handleUpload(e.target.files[0])} />
+          <button onClick={handleReload}
+            style={{ background:T.surf2, color:T.smoke, border:`1px solid ${T.border}`,
+              borderRadius:6, padding:"6px 12px", fontSize:12, cursor:"pointer" }}>
+            ⟳ Reload
+          </button>
           <button onClick={() => fileRef.current?.click()} disabled={uploading}
             style={{ background:`linear-gradient(135deg,${T.purple},${T.purpleD})`,
               color:"#fff", border:"none", borderRadius:6, padding:"6px 14px",

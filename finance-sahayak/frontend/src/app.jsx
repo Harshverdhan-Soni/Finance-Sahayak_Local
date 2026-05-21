@@ -1353,19 +1353,25 @@ export default function FinanceSAHAYAK() {
         </div>
 
         {/* Main content */}
-        <div style={{flex:1,overflowY:"auto",padding:"20px 24px",minWidth:0,background:C.bg}}>
-          <div style={{fontFamily:"'DM Mono',monospace",fontSize:10,color:C.mid,letterSpacing:1,marginBottom:16,display:"flex",alignItems:"center",gap:6}}>
-            <span>Finance·SAHAYAK</span>
-            <span style={{color:C.dim}}>›</span>
-            <span style={{color:C.go}}>{navItem?.label||active}</span>
-            <span style={{color:C.dim}}>·</span>
-            <StatusDot ok={backendOk}/>
-            <span style={{color:backendOk?C.emL:C.red,fontSize:9}}>{backendOk?"Finance DB LIVE":"OFFLINE"}</span>
-            <span style={{color:C.dim}}>·</span>
-            <span style={{color:roleInfo.color,fontSize:9}}>{roleInfo.badge}: {user.name.split(" ")[0]}</span>
+        {(active==="excel"||active==="policy") ? (
+          <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden",minWidth:0,background:C.bg}}>
+            {MODULE_MAP[active]||<EmptyState icon="🔒" msg="Module not available for your role"/>}
           </div>
-          {MODULE_MAP[active]||<EmptyState icon="🔒" msg="Module not available for your role"/>}
-        </div>
+        ) : (
+          <div style={{flex:1,overflowY:"auto",padding:"20px 24px",minWidth:0,background:C.bg}}>
+            <div style={{fontFamily:"'DM Mono',monospace",fontSize:10,color:C.mid,letterSpacing:1,marginBottom:16,display:"flex",alignItems:"center",gap:6}}>
+              <span>Finance·SAHAYAK</span>
+              <span style={{color:C.dim}}>›</span>
+              <span style={{color:C.go}}>{navItem?.label||active}</span>
+              <span style={{color:C.dim}}>·</span>
+              <StatusDot ok={backendOk}/>
+              <span style={{color:backendOk?C.emL:C.red,fontSize:9}}>{backendOk?"Finance DB LIVE":"OFFLINE"}</span>
+              <span style={{color:C.dim}}>·</span>
+              <span style={{color:roleInfo.color,fontSize:9}}>{roleInfo.badge}: {user.name.split(" ")[0]}</span>
+            </div>
+            {MODULE_MAP[active]||<EmptyState icon="🔒" msg="Module not available for your role"/>}
+          </div>
+        )}
 
         {/* Chat drawer */}
         {chatOpen&&<div style={{width:420,flexShrink:0,display:"flex",flexDirection:"column",borderLeft:`1px solid ${C.border}55`,overflow:"hidden"}}>
